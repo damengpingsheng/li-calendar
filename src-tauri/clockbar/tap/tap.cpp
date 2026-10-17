@@ -1,5 +1,38 @@
 // lical_clock_tap — E/S 阶段 TAP DLL（方案 v2 §5 E；v30=B 阶段，v31~v48=C/D 阶段，
 // v49/v50=E，v51=S 阶段时钟段自定义，v64=六段统一）
+// v102 变更（修复 v98-101 裁剪从未生效的定位 bug）：BackgroundBorder 的查找从单层
+//   GetChild(omni,0) 改为两层下钻按名查找（OmniButton→Grid→[BackgroundBorder,
+//   ContentPresenter]——首子是 Grid 不是 Border，v99-101 单层取首子恒为 Grid，
+//   bgB 恒 0 → 裁剪静默跳过，clipwalk 遥测实证；外部评审对证据链的质疑由此成立）。
+//   悬停高亮裁剪（视觉分开）重新生效。margin 恒定 -7.2。
+// v100 变更（撤销 v98 Clip 裁剪——当时误判稳定性否决）：tap99.dll 在 explorer UI 线程引发
+//   访问冲突崩溃（事件日志实证故障模块 lical_clock_tap99.dll，explorer 两度重启），
+//   且用户实测 v98 悬停外观无变化（后经 v102 修复定位 bug 反证：v98 的裁剪从未找到
+//   目标执行，「无效」与「崩溃」是两个独立问题，前者是定位 bug，后者另查）。
+//   保留：v82 铃铛点击修复（host UIA OmniButtonLeft 候选）、v80-81 margin 适配、
+//   C0MEAS/C0OMNI 诊断、10s walk 遥测。
+// v98 变更（悬停高亮与铃铛视觉分开——最终方案）：BackgroundBorder 的悬停涂色会铺满
+//   整个按钮含铃铛槽位（用户实证「白色底板盖住铃铛」），而该层是按钮唯一命中填充，
+//   可见性/Opacity/画刷三种压制全部切断输入（v83-91 逐一实测，外部评审亦认可该结论
+//   未充分验证但风险成立）。改用 **Clip 裁剪**：把 BackgroundBorder 的渲染限制在时钟
+//   项宽度内（+2 容差），铃铛槽位不参与点亮——层保持可见/画刷原样/命中不破坏（透明
+//   画刷可命中，微软文档+C2 Border 实证），铃铛字形在其兄弟子树渲染顺序在后不受影
+//   响，点击照常落铃铛按钮。铃铛项不在树时清除裁剪（高亮回 v76 全宽形态）。
+//   margin 恒定 -7.2（废除 v96-97 宽度分派——按钮宽随内容漂移，常数阈值在无铃铛态
+//   误判，分隔线左移 13px 露出高亮右缘，用户截图实证）。
+// v92 变更（撤销 v83-v91 悬停层压制实验）：BackgroundBorder 是按钮唯一的命中填充，
+//   Visibility=Collapsed（v83-85/88）、Opacity=0（v89）、换透明刷（v90-91）三种压法
+//   全部切断整个按钮的指针输入（tooltip/悬停事件/网格命中全死，逐一实测）——原生
+//   悬停高亮无法在不破坏输入的前提下压制。撤销全部悬停层触碰，悬停高亮盖铃铛=单按钮
+//   原生行为，保留。保留 v80-81 的无损适配：铃铛在树判定（非时钟子项且占宽>1 DIP）→
+//   margin 回模板值 + reflow 两行预算按溢出让位；10s 节流 walk 遥测。
+// v82 变更（host 侧 clock_window.rs，铃铛点击修复）：UIA 类名候选补
+//   「SystemTray.OmniButtonLeft」——此前精确匹配 "SystemTray.OmniButton" 永远 miss，
+//   时钟矩形长期回落注册表旧快照（3381-3819 含铃铛槽位），钩子/覆盖层按此吞掉铃铛
+//   点击 → 点铃铛弹不出通知界面。v82 起矩形实时准确（含铃铛时自动排除铃铛区）。
+// v80 变更（设计修正，撤销 v77-v79）：铃铛的显示/状态/交互完全还给系统，松鼠日历只
+//   做适配——删除强制 Collapsed 隐藏铃铛的全部逻辑（隐藏系统通知指示属于改写系统
+//   行为，越界）；保留探测，驱动 sp 右 margin 切换与 reflow 两行预算让位。
 // v76 变更（用户反馈）：分隔线与悬停高亮右缘重叠——sp 右 margin −5 → −7.2（用户
 //   02:14 悬停全屏截图实测：高亮右缘 x≈3817-3818，线在 x≈3813，越过线右延 ~5px；
 //   右移 2.2 DIP 后线压在缘上，距细条 ~1px。文字随盒同步右移）。
@@ -258,6 +291,28 @@ static wuc::CoreDispatcher  g_disp{ nullptr };  // advise 线程在 Advise 返�
 // 管道句柄（pipe 线程写，供 tap→host 主动消息）
 static volatile HANDLE g_pipeH = INVALID_HANDLE_VALUE;
 
+// ── v108 即时适配（布局/树变化驱动，合并重复；1s tick 仅兜底）──────────
+static void CornerBellApplyUi();        // 定义于 v80 段
+static volatile LONG s_adaptQueued = 0; // 0=空闲，1=已排队/执行中（合并去重）
+
+// 布局或树变化时由对应事件调用：经 dispatcher 排队到 UI 线程立即执行一次适配，
+// 合并重复请求；dispatcher 关闭等失败时清闸，交由 1s tick 兜底。
+static bool QueueCornerBellApplyUi() {
+    if (InterlockedExchange(&s_adaptQueued, 1) == 1) return false;
+    auto disp = g_disp;
+    if (!disp) { InterlockedExchange(&s_adaptQueued, 0); return false; }
+    try {
+        disp.RunAsync(wuc::CoreDispatcherPriority::Normal, []() {
+            try { CornerBellApplyUi(); } catch (...) { log_line("CORNER queued run EXCEPTION"); }
+            InterlockedExchange(&s_adaptQueued, 0);
+        });
+        return true;
+    } catch (...) {
+        InterlockedExchange(&s_adaptQueued, 0);
+        return false;
+    }
+}
+
 // ── 树跟踪 + 快照 + 代次（g_stateLock 保护）───────────
 struct Node {
     std::string type, name;
@@ -412,6 +467,8 @@ class TapObject : public IObjectWithSite, public IVisualTreeServiceCallback2 {
     // 铁律（血泪 #5）：只更新节点图/定位/发消息；零引擎调用、零 m_lock、零 g_stateLock 等待。
     void TrackTree(ParentChildRelation relation, VisualElement element,
                    VisualMutationType mutationType) {
+        // v108：树变化（含铃铛项插入/移除）即排队即时适配（去重闸合并；零引擎调用）
+        if (g_panelOn) QueueCornerBellApplyUi();
         char typeA[96] = "", nameA[96] = "";
         if (element.Type) WideCharToMultiByte(CP_UTF8, 0, element.Type, -1, typeA, sizeof(typeA), NULL, NULL);
         if (element.Name) WideCharToMultiByte(CP_UTF8, 0, element.Name, -1, nameA, sizeof(nameA), NULL, NULL);
@@ -957,6 +1014,28 @@ static wfnd::IInspectable g_gridRef{ nullptr };     // v71 包裹 Grid（两行�
 static wfnd::IInspectable g_sepRef{ nullptr };      // v71 右缘分隔竖线（Border 1 DIP，主题跟随半透明）
 static wfnd::IInspectable g_seg[6]{ nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
 static const char* SEGNAME[6] = { "weather", "festival", "term", "lunar", "time", "date" };
+// v82：OmniButton 子树 dump（c0tree 诊断用，深度有界）
+static void DumpOmniSub(wux::DependencyObject const& node, int depth, int maxDepth) {
+    try {
+        int n = wuxm::VisualTreeHelper::GetChildrenCount(node);
+        for (int i = 0; i < n; i++) {
+            auto c = wuxm::VisualTreeHelper::GetChild(node, i);
+            char clsA[128] = "", nmA[96] = "";
+            try { w2a(winrt::get_class_name(c).c_str(), clsA, sizeof(clsA)); } catch (...) {}
+            try { if (auto f = c.try_as<wux::FrameworkElement>()) w2a(f.Name().c_str(), nmA, sizeof(nmA)); } catch (...) {}
+            double aw = -1;
+            int vis = -1;
+            try { if (auto f = c.try_as<wux::FrameworkElement>()) aw = f.ActualWidth(); } catch (...) {}
+            try { if (auto u = c.try_as<wux::UIElement>()) vis = (int)u.Visibility(); } catch (...) {}
+            char pad[16] = "";
+            for (int t = 0; t < depth && t < 7; t++) pad[t] = ' ';
+            pad[depth < 7 ? depth : 7] = 0;
+            log_line("C0OMNI %sd%d[%d] cls=%s name=%s act=%.1f vis=%d", pad, depth, i, clsA, nmA, aw, vis);
+            if (depth < maxDepth) DumpOmniSub(c, depth + 1, maxDepth);
+        }
+    } catch (...) { log_line("C0OMNI dump exception d=%d", depth); }
+}
+
 static int RunC0Job(std::shared_ptr<UiJob> job, DWORD timeoutMs) {
     wuc::CoreDispatcher disp{ nullptr };
     AcquireSRWLockShared(&g_stateLock); disp = g_disp; ReleaseSRWLockShared(&g_stateLock);
@@ -998,11 +1077,56 @@ static int RunC0Job(std::shared_ptr<UiJob> job, DWORD timeoutMs) {
                         }
                     }
                     wux::DependencyObject cur = tb;
+                    wux::DependencyObject omni{ nullptr }; // d=12：NotificationCenterButton（v82 子树 dump）
                     for (int d = 0; d < 14; d++) {
                         FwDump("C0TREE", d, cur.as<wfnd::IInspectable>());
+                        if (d == 12) omni = cur;
                         auto parent = wuxm::VisualTreeHelper::GetParent(cur);
                         if (!parent) break;
                         cur = parent;
+                    }
+                    // v82：OmniButton 子树 dump（悬停高亮层身份定位——视觉分开需求的前置侦查）
+                    if (omni) {
+                        log_line("C0OMNI begin");
+                        DumpOmniSub(omni, 0, 2);
+                        log_line("C0OMNI end");
+                    }
+                    // v108：悬停高亮证据链 dump——BackgroundBorder 与铃铛项子树的绘制/
+                    // 命中属性（哪层画白底、各层边界与不透明度），供视觉分离方案取证。
+                    if (omni) {
+                        log_line("C0BG begin");
+                        int nOmniBg = wuxm::VisualTreeHelper::GetChildrenCount(omni);
+                        for (int i = 0; i < nOmniBg; i++) {
+                            auto lvl1 = wuxm::VisualTreeHelper::GetChild(omni, i);
+                            char cls1[128] = "", nm1[96] = "";
+                            try { w2a(winrt::get_class_name(lvl1).c_str(), cls1, sizeof(cls1)); } catch (...) {}
+                            try { if (auto f = lvl1.try_as<wux::FrameworkElement>()) w2a(f.Name().c_str(), nm1, sizeof(nm1)); } catch (...) {}
+                            auto fe1 = lvl1.try_as<wux::FrameworkElement>();
+                            if (!fe1) continue;
+                            auto slot1 = wux::Controls::Primitives::LayoutInformation::GetLayoutSlot(fe1);
+                            log_line("C0BG lvl1[%d] cls=%s name=%s slot=[%.1f %.1f %.1f %.1f]",
+                                     i, cls1, nm1, slot1.X, slot1.Y, slot1.Width, slot1.Height);
+                            int n2 = wuxm::VisualTreeHelper::GetChildrenCount(lvl1);
+                            for (int j = 0; j < n2; j++) {
+                                auto lvl2 = wuxm::VisualTreeHelper::GetChild(lvl1, j);
+                                char cls2[128] = "", nm2[96] = "";
+                                try { w2a(winrt::get_class_name(lvl2).c_str(), cls2, sizeof(cls2)); } catch (...) {}
+                                try { if (auto f = lvl2.try_as<wux::FrameworkElement>()) w2a(f.Name().c_str(), nm2, sizeof(nm2)); } catch (...) {}
+                                auto fe2 = lvl2.try_as<wux::FrameworkElement>();
+                                if (!fe2) continue;
+                                auto slot2 = wux::Controls::Primitives::LayoutInformation::GetLayoutSlot(fe2);
+                                log_line("C0BG   lvl2[%d] cls=%s name=%s slot=[%.1f %.1f %.1f %.1f]",
+                                         j, cls2, nm2, slot2.X, slot2.Y, slot2.Width, slot2.Height);
+                                int n3 = wuxm::VisualTreeHelper::GetChildrenCount(lvl2);
+                                for (int k = 0; k < n3 && k < 8; k++) {
+                                    auto lvl3 = wuxm::VisualTreeHelper::GetChild(lvl2, k);
+                                    char cls3[128] = "";
+                                    try { w2a(winrt::get_class_name(lvl3).c_str(), cls3, sizeof(cls3)); } catch (...) {}
+                                    log_line("C0BG     lvl3[%d] cls=%s", k, cls3);
+                                }
+                            }
+                        }
+                        log_line("C0BG end");
                     }
                     auto cIns = getObj(hCont);
                     if (auto grid = cIns.try_as<wux::Controls::Grid>()) {
@@ -1085,6 +1209,25 @@ static int RunC0Job(std::shared_ptr<UiJob> job, DWORD timeoutMs) {
                         try {
                             auto m = sp.Margin();
                             log_line("C0MEAS sp margin=[%.1f %.1f %.1f %.1f]", m.Left, m.Top, m.Right, m.Bottom);
+                        } catch (...) {}
+                        // v80：ItemsHost 子项 dump（铃铛项探测验证；铃铛本身由系统管理）
+                        try {
+                            auto cur = sp.as<wux::DependencyObject>();
+                            for (int hop = 0; hop < 7 && cur; hop++)
+                                cur = wuxm::VisualTreeHelper::GetParent(cur);
+                            if (auto pn = cur ? cur.try_as<wux::Controls::Panel>() : nullptr) {
+                                auto ich = pn.Children();
+                                for (uint32_t i = 0; i < ich.Size(); i++) {
+                                    auto e = ich.GetAt(i);
+                                    char clsA[128] = "";
+                                    try { w2a(winrt::get_class_name(e).c_str(), clsA, sizeof(clsA)); } catch (...) {}
+                                    auto fe2 = e.try_as<wux::FrameworkElement>();
+                                    auto u2 = e.try_as<wux::UIElement>();
+                                    log_line("C0MEAS corner item[%u] cls=%s act=%.1f vis=%d",
+                                             i, clsA, fe2 ? fe2.ActualWidth() : -1.0,
+                                             u2 ? (int)u2.Visibility() : -1);
+                                }
+                            }
                         } catch (...) {}
                         for (int i = 0; i < 6; i++) {
                             if (!g_seg[i]) continue;
@@ -1306,6 +1449,7 @@ static int g_tipSavedCount = 0;
 // 未收到，泄漏持续 7 分钟）。volatile LONG64 对齐 64 位读写在 x64 原子。
 static volatile LONG64 g_tipLeaseDeadline = 0;
 static volatile LONG g_tipWatchRunning = 0;
+
 // 恢复全部已保存的 tooltip 附加属性（UI 线程专用；幂等，零保存对时为无害空操作）。
 static void TipRestoreAllUi() {
     if (g_tipSavedCount <= 0) return;
@@ -1525,6 +1669,178 @@ static void LayoutHpanelChildren(wux::Controls::StackPanel const& hp,
             visIdx++;
         }
     }
+}
+
+// ── v80 角落铃铛项适配（仅 UI 线程；探测驱动 margin 与 reflow 预算，不触碰系统元素）──
+// 层级（c0tree 实测）：sp(d1)→ContainerGrid(d2)→DTIC(d3)→ContentGrid(d4)→
+// ContainerGrid(d5)→SystemTrayIcon(d6)→ContentPresenter(d7=时钟项)→StackPanel(d8=ItemsHost)。
+// 勿扰态/悬停窥视时系统往 ItemsHost 插入铃铛项（ContentPresenter 包装 OmniButtonRight），
+// 同时收走按钮 4 DIP 右内边距（d5 250.3→246.3）。v77-v79 曾强制 Collapsed 隐藏铃铛——
+// 改写系统行为，越界，已撤销。现在只探测铃铛是否在树，驱动 sp 右 margin：
+//   铃铛不在树 → -7.2（v76 基线：分隔线压悬停高亮右缘）
+//   铃铛在树   → 模板快照值（内容收进时钟自身布局区，不侵铃铛槽位）
+// 铃铛的可见性/状态/交互完全由系统管理；悬停高亮覆盖铃铛=单按钮原生行为，保留。
+// 判定收紧（v79 教训）：非时钟子项必须子树含 OmniButton 类元素才判为铃铛，
+// 不再「非时钟即铃铛」。
+// v106 BackgroundBorder 适配状态（快照 Margin/CornerRadius；仅 UI 线程触达）
+static wux::DependencyObject s_bgBorderDo{ nullptr };
+static wux::Thickness g_snapBgMargin{ 0, 0, 0, 0 };
+static wux::CornerRadius g_snapBgCorner{ 0, 0, 0, 0 };
+static bool s_bgBorderSnapped = false;
+
+static void CornerBellApplyUi() {
+    InterlockedExchange(&s_adaptQueued, 0); // 排队闸随执行清零（期间新树变化会重新置位）
+    if (!g_panelOn) return;
+    auto sp = g_spRef ? g_spRef.try_as<wux::Controls::StackPanel>() : nullptr;
+    if (!sp) return;
+    try {
+        auto cur = sp.as<wux::DependencyObject>();
+        wux::DependencyObject clockItem{ nullptr }, itemsHost{ nullptr }, omni{ nullptr };
+        for (int hop = 1; hop <= 11 && cur; hop++) {
+            cur = wuxm::VisualTreeHelper::GetParent(cur);
+            if (hop == 6) clockItem = cur;
+            if (hop == 7) itemsHost = cur;
+            if (hop == 11) omni = cur; // NotificationCenterButton（C0OMNI dump 实证 d=12@Time 链）
+        }
+        auto panel = itemsHost ? itemsHost.try_as<wux::Controls::Panel>() : nullptr;
+        if (!panel || !clockItem) return;
+        auto ch = panel.Children();
+        // 时钟项必须确在 ItemsHost 内，否则结构有变，整体放弃（绝不盲判）
+        auto clockUi = clockItem.try_as<wux::UIElement>();
+        bool clockFound = false;
+        for (uint32_t c = 0; clockUi && c < ch.Size(); c++)
+            if (winrt::get_abi(ch.GetAt(c)) == winrt::get_abi(clockUi)) { clockFound = true; break; }
+        if (!clockFound) return;
+        bool bellInTree = false;
+        for (uint32_t c = 0; c < ch.Size(); c++) {
+            auto ui = ch.GetAt(c);
+            if (clockUi && winrt::get_abi(ui) == winrt::get_abi(clockUi)) continue;
+            // v86 判定：非时钟子项且实际占布局宽度（>1 DIP）即视为角落占用项。
+            // 实测铃铛子树为 ContentPresenter→SystemTray.IconView→Grid→Grid→
+            // TextIconContent（字形图标，无 OmniButton 类——v85 取证），类名匹配
+            // 不可行；让位语义下「任何占宽的非时钟兄弟」都应触发，广度即正确性。
+            if (auto f = ui.try_as<wux::FrameworkElement>()) {
+                if (f.ActualWidth() > 1.0) { bellInTree = true; break; }
+            }
+        }
+        static bool lastBell = false;
+        if (bellInTree != lastBell) {
+            lastBell = bellInTree;
+            log_line("CORNER bell %s tree", bellInTree ? "ENTER" : "LEAVE");
+        }
+        // v84 遥测（10s 节流）：walk 各节点在位性 + 判定结果——零日志=函数未执行到，
+        // 有日志可定位断在哪一跳。
+        {
+            static DWORD s_lastWalkLog = 0;
+            DWORD nowMs = GetTickCount();
+            if (s_lastWalkLog == 0 || nowMs - s_lastWalkLog > 10000) {
+                s_lastWalkLog = nowMs;
+                log_line("CORNER walk: tick=%lu clock=%d host=%d omni=%d children=%u found=%d bell=%d margin=%.1f",
+                         GetTickCount(), clockItem ? 1 : 0, itemsHost ? 1 : 0, omni ? 1 : 0,
+                         panel ? (int)ch.Size() : -1, clockFound ? 1 : 0, bellInTree ? 1 : 0,
+                         sp.Margin().Right);
+            }
+        }
+        // v98 两件套（替代 v96-97 的宽度分派 margin——按钮宽随内容漂移，常数阈值在
+        // 无铃铛态误判（用户截图 10-11 实证分隔线左移 13px 露出高亮右缘））：
+        // ① margin 恒定 -7.2（v76 基线：分隔线压高亮右缘，两种铃铛状态实测成立）。
+        // ② 悬停高亮裁剪：BackgroundBorder（按钮唯一命中填充+悬停高亮层）的悬停涂色
+        //    会铺满整个按钮含铃铛槽位（用户实证「白色底板盖住铃铛」）。用 Clip 把该层
+        //    渲染限制在时钟项宽度内（+2 容差），铃铛槽位不参与点亮——铃铛字形在其兄弟
+        //    子树（渲染顺序在后）不受影响，点击照常落到铃铛按钮。Clip 只影响该层自身
+        //    的渲染与命中范围，可见性/画刷/输入链全部原样（透明画刷可命中——微软文档
+        //    +C2 Border v76 实证）。铃铛项不在树时清除裁剪（高亮回 v76 全宽形态）。
+        //    【血泪】BackgroundBorder 的可见性/Opacity/画刷不可动（v88/89/90-91 三种
+        //    手法全部切断整个按钮的指针输入，逐一实测）——Clip 是唯一不破坏输入的手法。
+        constexpr double kMargin = -7.2;
+        double curR = sp.Margin().Right;
+        if ((curR > kMargin + 0.05 || curR < kMargin - 0.05) && curR <= -0.9) {
+            auto mg = sp.Margin();
+            mg.Right = kMargin;
+            sp.Margin(mg);
+            log_line("CORNER bell margin right %.1f -> %.1f", curR, kMargin);
+        }
+        // v106 悬停高亮与铃铛分离（最终方案）：BackgroundBorder（按钮唯一命中填充+
+        // 悬停高亮层，可见性/Opacity/画刷/Clip 均不可动——v83-91 三种压法断输入、
+        // v98-102 Clip 崩 explorer 且从未生效、遮罩不匹配半透明任务栏，逐一实测）。
+        // 改为收缩 BackgroundBorder 自身边距：铃铛项在树时右缘 -30 DIP，高亮涂色与
+        // 命中随槽位收缩到内容/铃铛边界（右缘圆角=原生 CornerRadius 自动跟随，与左缘
+        // 一致）；铃铛项不在树或勿扰关 → 还原快照。可命中性/输入链全程无损。
+        if (omni && clockUi) {
+            try {
+                // 两层下钻找 BackgroundBorder（OmniButton→Grid→按名 BackgroundBorder；
+                // 【v101 血泪】单层取 GetChild(omni,0) 拿到的是 Grid 恒 null，clipwalk 实证）
+                wux::Controls::Border bgB{ nullptr };
+                int nOmni = wuxm::VisualTreeHelper::GetChildrenCount(omni);
+                for (int i = 0; i < nOmni && !bgB; i++) {
+                    auto lvl1 = wuxm::VisualTreeHelper::GetChild(omni, i);
+                    if (auto b1 = lvl1.try_as<wux::Controls::Border>()) {
+                        try { if (b1.Name() == L"BackgroundBorder") bgB = b1; } catch (...) {}
+                        if (bgB) break;
+                    }
+                    int n1 = wuxm::VisualTreeHelper::GetChildrenCount(lvl1);
+                    for (int j = 0; j < n1 && !bgB; j++) {
+                        if (auto b2 = wuxm::VisualTreeHelper::GetChild(lvl1, j).try_as<wux::Controls::Border>()) {
+                            try { if (b2.Name() == L"BackgroundBorder") bgB = b2; } catch (...) {}
+                        }
+                    }
+                }
+                if (bgB) {
+                    auto bgFe = bgB.try_as<wux::FrameworkElement>();
+                    auto curDo = bgB.as<wux::DependencyObject>();
+                    bool same = s_bgBorderDo && winrt::get_abi(s_bgBorderDo) == winrt::get_abi(curDo);
+                    if (bellInTree) {
+                        if (!same) {
+                            // 首次接管：快照 Margin 与 CornerRadius
+                            try {
+                                g_snapBgMargin = bgB.Margin();
+                                g_snapBgCorner = bgB.CornerRadius();
+                                s_bgBorderSnapped = true;
+                            } catch (...) {}
+                            s_bgBorderDo = curDo;
+                        }
+                        if (s_bgBorderSnapped) {
+                            // v107：右缘收缩。【v106 血泪】符号写反（负右边距=涂色向右
+                            // 扩展 30 DIP，白色铺到屏幕边缘盖住铃铛+细条，用户实证）。
+                            // 正右边距=右缘向内收缩。收缩量按布局槽位与分隔线实际位置
+                            // 动态计算：目标=分隔线左缘 - 2 DIP。圆角=原生 CornerRadius。
+                            auto slot = wux::Controls::Primitives::LayoutInformation::GetLayoutSlot(bgB);
+                            auto sepFe = g_sepRef.try_as<wux::FrameworkElement>();
+                            auto bgFe = bgB.try_as<wux::FrameworkElement>();
+                            if (!sepFe || !bgFe) return;
+                            auto ptSep = sepFe.TransformToVisual(nullptr).TransformPoint(winrt::Windows::Foundation::Point{ 0, 0 });
+                            auto ptBg = bgFe.TransformToVisual(nullptr).TransformPoint(winrt::Windows::Foundation::Point{ 0, 0 });
+                            // v108：留白减半（用户反馈）：2.0 → 1.0 DIP
+                            double wantMargin = slot.Width - (ptSep.X - ptBg.X - slot.X) + 1.0;
+                            auto mg = bgB.Margin();
+                            double wantR = g_snapBgMargin.Right + wantMargin;
+                            if (mg.Right > wantR + 0.05 || mg.Right < wantR - 0.05) {
+                                mg.Right = wantR;
+                                bgB.Margin(mg);
+                                log_line("CORNER bg margin right -> %.1f (slotW=%.1f sep=%.1f tick=%lu)", wantR, slot.Width, ptSep.X, GetTickCount());
+                            }
+                            auto cr = bgB.CornerRadius();
+                            if (cr.TopRight != 4.0 || cr.BottomRight != 4.0) {
+                                bgB.CornerRadius(wux::CornerRadius{ 4.0, 4.0, 4.0, 4.0 });
+                                log_line("CORNER bg corner radius -> 4 (右缘圆角与左缘一致)");
+                            }
+                        }
+                    } else if (same) {
+                        // 铃铛项离开（移除/收起不可见）：还原快照
+                        if (auto prev = s_bgBorderDo.try_as<wux::Controls::Border>()) {
+                            try {
+                                prev.Margin(g_snapBgMargin);
+                                prev.CornerRadius(g_snapBgCorner);
+                                log_line("CORNER bg restored (bell left)");
+                            } catch (...) {}
+                        }
+                        s_bgBorderDo = nullptr;
+                        s_bgBorderSnapped = false;
+                    }
+                }
+            } catch (...) { log_line("CORNER bg adapt exception"); }
+        }
+    } catch (...) { log_line("CORNER bell apply exception"); }
 }
 
 // 树重建（gen++）时由 TrackTree 在 UI 线程调用：只置 panelOn=0（引用保留——断线时
@@ -1908,6 +2224,8 @@ static void PanelTick() {
             enforce(g_timeRef, g_snapTimeVis, 4, "Time");
             enforce(g_dateRef, g_snapDateVis, 5, "Date");
         }
+        // v80 角落铃铛探测：铃铛在树时收 margin，使内容留在时钟自身布局区（不隐藏铃铛）
+        CornerBellApplyUi();
         // v55/v64 段成员校验（按行泛化）：wanted 段须在其行面板内、unwanted 段须缺席，
         // 行归属变更同样失配；失配走整体重排（LayoutHpanelChildren）
         if (hp && hp2) {
@@ -2005,6 +2323,8 @@ static void PanelReflow(wux::Controls::StackPanel const& hp, wux::Controls::Stac
         bool m1 = true;
         double sum1 = rowSum(1, &m1);
         if (!m1) return; // 级联期度量未就绪，等下一轮
+        // v93：铃铛在树时不再收缩预算——margin 随动（回模板值）已把内容收进自身区域，
+        // 再缩预算会按段整体裁剪（v92 实测行1 天气全没），代价远超 6px 的越界收益。
         double budget = g_style.capw;
         if (auto f4 = g_seg[4] ? g_seg[4].try_as<wux::FrameworkElement>() : nullptr) {
             double td = f4.DesiredSize().Width;
@@ -2489,6 +2809,7 @@ static HRESULT PanelBuild(bool rebuildAfterGen) {
     }
     g_panelGen = gen;
     InterlockedExchange(&g_panelOn, 1);
+    CornerBellApplyUi(); // v80：建面板即探测铃铛并落对应 margin（勿扰态已在场时零闪现）
     {
         char s0[96], s1[96], s2[96], s3[96], s4[96], s5[96];
         w2a(g_segText[0], s0, sizeof(s0)); w2a(g_segText[1], s1, sizeof(s1));
@@ -2523,6 +2844,8 @@ static HRESULT PanelBuild(bool rebuildAfterGen) {
                 wuxm::SolidColorBrush brush;
                 brush.Color(winrt::Windows::UI::Colors::Transparent());
                 border.Background(brush);
+                // v94：悬停高亮自绘（v86 实测 CornerRadius 之后 C2 指针事件疑似失灵，
+                // v94 去掉 CornerRadius 并加节流日志定位）。进入/移动=白 50%，离开=透明。
                 g_borderRef = border;
                 winrt::weak_ref<wux::Controls::Border> bw = border;
                 // v38：指针按下/释放一律标记 Handled——阻断向原生按钮的冒泡
@@ -2537,21 +2860,6 @@ static HRESULT PanelBuild(bool rebuildAfterGen) {
                 });
                 border.PointerReleased([](wfnd::IInspectable const&, wux::Input::PointerRoutedEventArgs const& e) {
                     try { e.Handled(true); } catch (...) {}
-                });
-                border.PointerEntered([](wfnd::IInspectable const& s, wux::Input::PointerRoutedEventArgs const&) {
-                    // Read-only diagnostics; deliberately leave the event unhandled.
-                    try {
-                        auto cur = s.as<wux::DependencyObject>();
-                        for (int depth = 0; cur && depth < 12; ++depth) {
-                            auto tip = wux::Controls::ToolTipService::GetToolTip(cur);
-                            if (tip) {
-                                char cls[128] = "";
-                                w2a(winrt::get_class_name(tip).c_str(), cls, sizeof(cls));
-                                log_line("HOVER native tooltip depth=%d class=%s", depth, cls);
-                            }
-                            cur = wuxm::VisualTreeHelper::GetParent(cur);
-                        }
-                    } catch (...) { log_line("HOVER inspect failed"); }
                 });
                 // v40：ContextRequested 是 Win11 右键菜单的统一触发事件（右压即发、
                 // 经冒泡到原生按钮开「通知设置」飞出）；v38 的按下手势拦截被实测为
@@ -2668,6 +2976,19 @@ static void PanelFree(bool restoreNative) {
             }
             g_spMarginSnapped = false;
         }
+        // v106：BackgroundBorder Margin/CornerRadius 还原（还政于系统）
+        if (s_bgBorderDo) {
+            if (auto prev = s_bgBorderDo.try_as<wux::Controls::Border>()) {
+                try {
+                    prev.Margin(g_snapBgMargin);
+                    prev.CornerRadius(g_snapBgCorner);
+                    log_line("CORNER bg restored (panel free)");
+                } catch (...) {}
+            }
+            s_bgBorderDo = nullptr;
+            s_bgBorderSnapped = false;
+        }
+        // v80：铃铛项不再被触碰（v77-v79 的快照恢复随强制隐藏一并撤销），无需此处恢复
     }
     // 摘自建包裹 Grid（两行横板+分隔竖线全在其内，随 Grid 一起离开视觉树；
     // 不触碰原生 Time/Date 位置）。横板直插 sp 的旧路径兜底保留（引用半建态防御）。

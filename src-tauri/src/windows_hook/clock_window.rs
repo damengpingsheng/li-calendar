@@ -116,8 +116,17 @@ pub fn get_clock_rect_via_uia() -> (Option<RECT>, &'static str) {
             }
         }
 
-        // 再按类名枚举若干候选（含 Win11 OmniButton 等）
-        let class_names = ["ClockButton", "TrayClockWClass", "SystemTray.OmniButton"];
+        // 再按类名枚举若干候选（含 Win11 OmniButton 等）。
+        // v81：补「SystemTray.OmniButtonLeft」——Win11 XAML 托盘时钟按钮实际类名为
+        // OmniButtonLeft/Right（Right=勿扰/通知铃铛项），此前精确匹配 "SystemTray.
+        // OmniButton" 永远 miss → 探测长期回落注册表旧快照 → 铃铛出现时（时钟按钮
+        // 左移、右缘 3776）钩子仍按旧矩形 3381-3819 吞点击，铃铛点击被当成点时钟。
+        let class_names = [
+            "ClockButton",
+            "TrayClockWClass",
+            "SystemTray.OmniButton",
+            "SystemTray.OmniButtonLeft",
+        ];
         for class_name in class_names {
             let Ok(condition) = automation
                 .CreatePropertyCondition(UIA_ClassNamePropertyId, &VARIANT::from(class_name))
