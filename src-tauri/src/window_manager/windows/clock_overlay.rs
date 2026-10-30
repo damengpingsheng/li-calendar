@@ -341,6 +341,24 @@ pub fn window_hwnd_by_label(app_handle: &AppHandle, label: &str) -> Option<HWND>
     app_handle.get_webview_window(label).and_then(|w| get_window_hwnd(&w))
 }
 
+/// 钩子时钟点击归属判定用：根窗口是否为本模块管理的自有时钟表面
+/// （覆盖层 clock_overlay 或原生遮盖条——两者均为本进程顶层窗）。
+/// 任务栏树（Shell_TrayWnd）及 explorer 同进程表面的比对在钩子侧完成。
+/// `IsWindow` 守卫防句柄回收复用导致的误认。
+pub fn is_own_clock_surface_root(root: HWND) -> bool {
+    if root.0.is_null() {
+        return false;
+    }
+    let candidates = [
+        OVERLAY_HWND.lock().ok().and_then(|g| *g),
+        COVER_HWND.lock().ok().and_then(|g| *g),
+    ];
+    candidates.iter().flatten().any(|&h| unsafe {
+        let hwnd = HWND(h as *mut core::ffi::c_void);
+        IsWindow(Some(hwnd)).as_bool() && GetAncestor(hwnd, GA_ROOT) == root
+    })
+}
+
 /// Phase 0 启动入口：构建覆盖层（隐藏）并等待 UIA 时钟矩形就绪后贴合显示。
 ///
 /// UIA 初始化在钩子消息线程上，时序可能晚于此处；每 500ms 重试、最多 10 秒。

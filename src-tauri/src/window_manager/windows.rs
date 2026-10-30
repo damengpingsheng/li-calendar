@@ -32,6 +32,7 @@ pub use clock_overlay::hide_cover_sliver;
 pub use clock_overlay::overlay_diag_dump;
 pub use clock_overlay::update_clock_overlay_visibility;
 pub use clock_overlay::window_hwnd_by_label;
+pub use clock_overlay::is_own_clock_surface_root;
 
 /// 管理任务栏日历弹窗、桌面日历与可选叠加说明窗口。
 pub struct CalendarWindowManager {

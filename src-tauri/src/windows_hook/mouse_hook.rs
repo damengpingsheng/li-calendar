@@ -348,12 +348,21 @@ unsafe fn describe_hwnd(hwnd: HWND) -> String {
     format!("0x{:X}(class={class},pid={pid})", hwnd.0 as usize)
 }
 
-/// 在低级钩子回调内记录按钮事件的落点窗口与 GUI 线程状态（诊断构建专用，保持轻量）。
+/// 在低级钩子回调内记录按钮事件的落点窗口与 GUI 线程状态（诊断专用，保持轻量）。
+///
+/// 门控：存在标记文件 `D:\agents_tmp\hook_forensics` 时才记录——低级钩子回调
+/// 内做常规文件 I/O 有超时摘钩风险，生产环境默认关闭（历史版本曾无条件写盘
+/// 攒出 13.6MB 日志）。
 fn forensics_log_event(msg: u32, x: i32, y: i32) {
+    if !std::path::Path::new(r"D:\agents_tmp\hook_forensics").exists() {
+        return;
+    }
     let in_clock = is_mouse_in_clock_area(x, y);
     let menu_open = IS_MENU_OPEN.load(Ordering::SeqCst);
     let fullscreen = is_foreground_fullscreen();
-    let will_swallow = in_clock && !menu_open && !fullscreen;
+    // 实际吞放依据=命中归属（owned）；fs 仅作矩形判定对照取证。
+    let owned = in_clock && unsafe { click_hits_own_clock_surface(x, y) };
+    let will_swallow = owned && !menu_open;
     let line = unsafe {
         let under = WindowFromPoint(POINT { x, y });
         let mut gti: GUITHREADINFO = std::mem::zeroed();
@@ -361,7 +370,7 @@ fn forensics_log_event(msg: u32, x: i32, y: i32) {
         let _ = GetGUIThreadInfo(0, &mut gti);
         let fg = GetForegroundWindow();
         format!(
-            "fx: msg=0x{msg:X} at=({x},{y}) under={} cap={} active={} fg={} clock={in_clock} menu={menu_open} fs={fullscreen} decision={}",
+            "fx: msg=0x{msg:X} at=({x},{y}) under={} cap={} active={} fg={} clock={in_clock} menu={menu_open} fs={fullscreen} owned={owned} decision={}",
             describe_hwnd(under),
             describe_hwnd(gti.hwndCapture),
             describe_hwnd(gti.hwndActive),
@@ -384,6 +393,61 @@ fn forensics_log_event(msg: u32, x: i32, y: i32) {
             use std::io::Write;
             let _ = writeln!(guard.as_mut().expect("checked"), "{line}");
         }
+    }
+}
+
+/// 时钟区点击归属判定：点击坐标此刻实际命中的表面是否归我们接管。
+///
+/// 缓存时钟矩形只回答「坐标是否在时钟位」；全屏视频盖住任务栏时点击实际
+/// 归播放器，由命中测试回答——「前台窗口矩形铺满屏幕」≠「鼠标点中了视频」，
+/// 反之任务栏已露出（如播放器退出全屏过渡期）时点时钟就应照常弹月历。
+/// 故 [`is_foreground_fullscreen`] 已退役为取证对照，不再参与吞放决策。
+///
+/// 捕获优先：拖拽进行中/残留捕获时系统把事件投给捕获窗口，
+/// `WindowFromPoint` 的几何结果不代表实际目标。命中为空判非归属（放行，
+/// 归属不明不劫持点击）。单点探测（点击坐标本身），不抄覆盖层可见性探测的
+/// 三点投票——任务栏别处露出不代表时钟位置也露出。
+unsafe fn click_hits_own_clock_surface(x: i32, y: i32) -> bool {
+    unsafe {
+        let mut gti: GUITHREADINFO = std::mem::zeroed();
+        gti.cbSize = std::mem::size_of::<GUITHREADINFO>() as u32;
+        if GetGUIThreadInfo(0, &mut gti).is_ok() && !gti.hwndCapture.0.is_null() {
+            return clock_surface_root_matches(GetAncestor(gti.hwndCapture, GA_ROOT));
+        }
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.0.is_null() {
+            return false;
+        }
+        clock_surface_root_matches(GetAncestor(hit, GA_ROOT))
+    }
+}
+
+/// 根窗口是否属于时钟点击应接管的表面：
+/// - 任务栏窗口树（Shell_TrayWnd 及其子窗口：托盘、时钟 XAML 岛、tap 注入
+///   面板，宿主均为 explorer）；
+/// - explorer 同进程的独立顶层表面——时钟位上被 Xaml_WindowedPopupClass
+///   （任务栏 tooltip/飞出层）等盖住时仍是任务栏自己的 UI，照常接管；
+/// - 自有时钟表面（clock_overlay 覆盖层 / 原生遮盖条，本进程）。
+/// 其余（播放器、我们自己的月历弹窗/设置窗等）一律不接管，点击放行给实际命中的窗口。
+unsafe fn clock_surface_root_matches(root: HWND) -> bool {
+    unsafe {
+        if root.0.is_null() {
+            return false;
+        }
+        let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+            return crate::window_manager::is_own_clock_surface_root(root);
+        };
+        if root == tray || root == GetAncestor(tray, GA_ROOT) {
+            return true;
+        }
+        let mut root_pid = 0u32;
+        let mut tray_pid = 0u32;
+        GetWindowThreadProcessId(root, Some(&mut root_pid));
+        GetWindowThreadProcessId(tray, Some(&mut tray_pid));
+        if root_pid != 0 && root_pid == tray_pid {
+            return true;
+        }
+        crate::window_manager::is_own_clock_surface_root(root)
     }
 }
 
@@ -429,18 +493,21 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     let in_clock = is_mouse_in_clock_area(x, y);
     let menu_open = IS_MENU_OPEN.load(Ordering::SeqCst);
     let native_tracking = NATIVE_MENU_TRACKING.load(Ordering::SeqCst);
-    let fullscreen = is_foreground_fullscreen();
-    // 本对按下/抬起不归我们处置（整体放行）的条件：
-    // 不在时钟区、全屏前台（游戏/视频）、或右键菜单正在显示。
-    let passthrough = !in_clock
-        || menu_open
-        || fullscreen;
+
+    // 归属判定：坐标在缓存时钟矩形内，且该位置此刻实际命中的表面归我们接管
+    // （任务栏树/自有时钟表面，捕获优先——详见 click_hits_own_clock_surface）。
+    // 全屏矩形判断不参与吞放：全屏窗口盖住任务栏时点击实际命中播放器 →
+    // owned=false 整对放行（视频控制条可点）；副屏全屏 + 主屏任务栏可见时
+    // 点主屏时钟 owned=true 照常弹月历；播放器退出全屏过渡期（矩形仍铺满而
+    // 任务栏已露出）点时钟同样照常弹。
+    let owned = in_clock && click_hits_own_clock_surface(x, y);
 
     // 成对处置铁律：系统只能看到完整的”按下+抬起”，绝不能出现只吞其一的孤儿
     // 事件——孤儿事件曾使任务栏输入状态卡死（表现为桌面图标左键点选失灵，
-    // 右键一次重建状态后恢复）。每次按下记录是否放行，抬起按配对决定吞放。
+    // 右键一次重建状态后恢复）。按下一次定下整对吞放；抬起只认按下时的决定，
+    // 与抬起时坐标是否仍在时钟区、前台/全屏状态是否变化无关（跨区域配对）。
     if is_down {
-        let passed = passthrough;
+        let passed = !owned;
         if msg == WM_LBUTTONDOWN {
             LEFT_LAST_PASSED.store(passed, Ordering::SeqCst);
         } else {
@@ -462,6 +529,10 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             if is_mouse_in_clock_area(x, y) {
                 if msg == WM_RBUTTONDOWN {
                     NATIVE_DISMISS_PENDING.store(true, Ordering::SeqCst);
+                } else {
+                    // 左键按下在此被吞（关菜单），抬起须配对吞——上方按 owned
+                    // 存的放行标志对 TPM 跟踪期（鼠标捕获在菜单窗）不适用。
+                    LEFT_LAST_PASSED.store(false, Ordering::SeqCst);
                 }
                 return LRESULT(1);
             }
@@ -492,25 +563,11 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
-    if !in_clock {
-        // 非时钟区域：放行，同时把左键按下投递给监听端——
-        // 用于 WIN+D 之后桌面日历被最小化时的自动恢复（桌面处于前台即可恢复）。
-        if is_down && msg == WM_LBUTTONDOWN {
-            if let Ok(sender_guard) = EVENT_SENDER.lock() {
-                if let Some(sender) = sender_guard.as_ref() {
-                    let event = ClickEvent { x, y, in_clock_area: false, button: MouseButton::Left };
-                    let _ = sender.send(event);
-                }
-            }
-        }
-        return CallNextHookEx(None, code, wparam, lparam);
-    }
-
-    // ---- 时钟区域正常拦截路径（fs=false、无菜单）----
     let is_left = msg == WM_LBUTTONDOWN || msg == WM_LBUTTONUP;
 
+    // ---- 抬起：跟随按下的处置，跨区域一致（时钟内吞下的抬起即使移到
+    // 时钟外也吞；按下被放行过的抬起照常放行）----
     if is_up {
-        // 抬起：仅当对应按下也被吞时才吞并触发动作；按下被放行过则配对放行
         if is_left {
             if LEFT_LAST_PASSED.load(Ordering::SeqCst) {
                 return CallNextHookEx(None, code, wparam, lparam);
@@ -544,8 +601,22 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     }
 
     // ---- 按下 ----
+    // 非归属放行：时钟区外，或时钟位此刻被播放器等窗口占据（全屏视频盖住
+    // 任务栏）。时钟区外的左键按下仍投递给监听端——用于 WIN+D 之后桌面
+    // 日历被最小化时的自动恢复（桌面处于前台即可恢复）。
+    if !owned {
+        if msg == WM_LBUTTONDOWN && !in_clock {
+            if let Ok(sender_guard) = EVENT_SENDER.lock() {
+                if let Some(sender) = sender_guard.as_ref() {
+                    let event = ClickEvent { x, y, in_clock_area: false, button: MouseButton::Left };
+                    let _ = sender.send(event);
+                }
+            }
+        }
+        return CallNextHookEx(None, code, wparam, lparam);
+    }
+
     if is_left {
-        LEFT_LAST_PASSED.store(false, Ordering::SeqCst);
         // 左键按下：投递切换月历事件
         if let Ok(sender_guard) = EVENT_SENDER.lock() {
             if let Some(sender) = sender_guard.as_ref() {
@@ -556,7 +627,6 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
         return LRESULT(1);
     }
 
-    RIGHT_LAST_PASSED.store(false, Ordering::SeqCst);
     unsafe {
         // 取消模式并伪造时钟区 `WM_MOUSELEAVE`（数值 675），收起系统 Tooltip
         if let Ok(shell_tray) = FindWindowW(w!("Shell_TrayWnd"), None) {
