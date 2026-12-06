@@ -1,5 +1,13 @@
 // lical_clock_tap — E/S 阶段 TAP DLL（方案 v2 §5 E；v30=B 阶段，v31~v48=C/D 阶段，
 // v49/v50=E，v51=S 阶段时钟段自定义，v64=六段统一）
+// v111 变更（天气段尾部裁字修复——容器 MaxWidth 截断子项渲染的度量/真值拉锯）：
+//   emoji 模式天气段=容器[pre|emoji|rest]，容器 MaxWidth=segmaxw 会把容器 DesiredSize
+//   钳到 segmaxw，而子项按真实宽度渲染——rest 未超 segmaxw 时不出省略号，容器渲染
+//   却被裁掉尾部（2026-12-06 实证：湿度功能加长文本后行1 真值 271.4 vs 度量 264.6，
+//   「级」字被裁；TruthWidthSync↔reflow 每秒互写拉锯）。修复：容器不再设 MaxWidth
+//   （其 DesiredSize=子项真实求和），rest 上限改为 segmaxw−pre宽−emoji宽（段总宽
+//   仍守 segmaxw 语义，超长时 rest 正确出省略号）；上限由 tick 每秒随动（城区名/
+//   emoji 宽度变化后一轮收敛，0.5 DIP 容差防写抖动，下限 24 DIP 兜底长城区名）。
 // v102 变更（修复 v98-101 裁剪从未生效的定位 bug）：BackgroundBorder 的查找从单层
 //   GetChild(omni,0) 改为两层下钻按名查找（OmniButton→Grid→[BackgroundBorder,
 //   ContentPresenter]——首子是 Grid 不是 Border，v99-101 单层取首子恒为 Grid，
@@ -1242,6 +1250,28 @@ static int RunC0Job(std::shared_ptr<UiJob> job, DWORD timeoutMs) {
                                 } catch (...) {}
                             }
                         }
+                        // v110 wx 内层三 TB 状态（天气段空白取证：零子项=引用残留复用、
+                        // len=0=Text 赋值失败、font=0=字号异常）
+                        if (g_seg[0]) {
+                            if (auto wxp = g_seg[0].try_as<wux::Controls::StackPanel>()) {
+                                try {
+                                    auto wch = wxp.Children();
+                                    log_line("C0MEAS wx children=%u", wch.Size());
+                                    for (uint32_t c = 0; c < wch.Size() && c < 4; c++) {
+                                        if (auto t = wch.GetAt(c).try_as<wux::Controls::TextBlock>()) {
+                                            auto u3 = t.try_as<wux::UIElement>();
+                                            log_line("C0MEAS wx tb[%u] len=%u font=%.1f vis=%d",
+                                                     c, (unsigned)t.Text().size(), t.FontSize(),
+                                                     u3 ? (int)u3.Visibility() : -1);
+                                        } else {
+                                            log_line("C0MEAS wx tb[%u] not-textblock", c);
+                                        }
+                                    }
+                                } catch (...) { log_line("C0MEAS wx dump EXCEPTION"); }
+                            } else {
+                                log_line("C0MEAS wx seg0 not-stackpanel (single-TB mode)");
+                            }
+                        }
                         for (int row = 1; row <= 2; row++) {
                             auto pref = row == 1 ? g_hpanelRef : g_hpanel2Ref;
                             if (auto p = pref ? pref.try_as<wux::Controls::StackPanel>() : nullptr) {
@@ -1611,12 +1641,20 @@ static void WxPartsApply(wux::Controls::TextBlock const& tb, size_t pre, const w
             restTb.Foreground(fg); emoTb.Foreground(fg);
             if (preTb) preTb.Foreground(fg);
         }
-    } catch (...) {}
+    } catch (const winrt::hresult_error& e) {
+        log_line("WX parts look hr=0x%08lx", (unsigned long)e.code().value);
+    } catch (...) {
+        log_line("WX parts look EXCEPTION");
+    }
     try {
         emoTb.Text(winrt::hstring(g_segEmoji));
         restTb.Text(winrt::hstring(rest));
         if (preTb) preTb.Text(winrt::hstring(std::wstring_view(g_segText[0], pre)));
-    } catch (...) {}
+    } catch (const winrt::hresult_error& e) {
+        log_line("WX parts text hr=0x%08lx (pre=%zu)", (unsigned long)e.code().value, pre);
+    } catch (...) {
+        log_line("WX parts text EXCEPTION (pre=%zu)", pre);
+    }
 }
 
 // v64：按 g_style.order + rows 重建两行横板子项顺序（UI 线程；winRT 调用非引擎调用）。
@@ -2131,6 +2169,34 @@ static void TruthWidthSync() {
     if (auto hp2 = g_hpanel2Ref.try_as<wux::Controls::StackPanel>()) sync(hp2, "row2");
 }
 
+// v111 rest 上限随动（UI 线程，tick 每秒）：容器不再设 MaxWidth 后，段总宽守
+// segmaxw 语义由 rest 承担：cap = segmaxw − pre 实宽 − emoji 实宽。pre/emoji 宽度
+// 用 ActualWidth（城区名/emoji 变化后度量滞后一轮，下一 tick 收敛）；0.5 DIP 容差
+// 防逐秒互写；下限 24 DIP 兜底超长城区名（此时段总宽可超 segmaxw，溢出交 reflow
+// 行预算按优先级隐藏）。pre/emoji 尚未度量（ActualWidth=0）时按未占计，首轮给
+// segmaxw 安全上限。
+static void WxRestCapSync() {
+    auto restTb = g_wxRestRef.try_as<wux::Controls::TextBlock>();
+    if (!restTb) return;
+    try {
+        double used = 0;
+        if (auto preTb = g_wxPreRef.try_as<wux::Controls::TextBlock>()) {
+            double w = preTb.ActualWidth();
+            if (w > 0) used += w;
+        }
+        if (auto emoTb = g_wxEmoRef.try_as<wux::Controls::TextBlock>()) {
+            double w = emoTb.ActualWidth();
+            if (w > 0) used += w;
+        }
+        double cap = g_style.segmaxw - used;
+        if (cap < 24.0) cap = 24.0;
+        double cur = restTb.MaxWidth();
+        if (cur > cap - 0.5 && cur < cap + 0.5) return;
+        restTb.MaxWidth(cap);
+        log_line("PANEL wx rest cap %.1f -> %.1f (pre+emo=%.1f)", cur, cap, used);
+    } catch (...) {}
+}
+
 static void PanelTick() {
     try {
         if (g_unloading) return; // v49：卸载序列开始后 tick 静默
@@ -2274,6 +2340,7 @@ static void PanelTick() {
             }
         }
         if (fixed) log_line("PANEL tick: fixed=%u", fixed);
+        WxRestCapSync(); // v111：rest 上限随动（先收紧再进 reflow，下一轮度量即准）
         // 宽度策略兜底：SizeChanged 漏掉的场景（如 c1set 改 capw）每秒复核一次（v55 两行各自预算）
         {
             auto hpR = g_hpanelRef.try_as<wux::Controls::StackPanel>();
@@ -2650,7 +2717,9 @@ static HRESULT PanelBuild(bool rebuildAfterGen) {
                 g_segDesired[0] = 0; // 清陈旧缓存
             }
             wx.VerticalAlignment(wux::VerticalAlignment::Center);
-            wx.MaxWidth(g_style.segmaxw);
+            // v111：容器不设 MaxWidth——容器上限会把 DesiredSize 钳小于子项真实求和，
+            // 渲染按子项全宽走 ⇒ 尾部被裁（v111 头注）；段总宽语义由 rest 上限承担
+            // （tick WxRestCapSync 随动），溢出兜底仍归 reflow 行预算。
             const wchar_t* hit = wcsstr(g_segText[0], g_segEmoji);
             size_t pre = hit ? (size_t)(hit - g_segText[0]) : 0;
             const wchar_t* rest = hit ? hit + wcslen(g_segEmoji) : g_segText[0];
@@ -2690,7 +2759,7 @@ static HRESULT PanelBuild(bool rebuildAfterGen) {
                     }
                 }
                 restTb.TextTrimming(wux::TextTrimming::CharacterEllipsis);
-                restTb.MaxWidth(g_style.segmaxw);
+                restTb.MaxWidth(g_style.segmaxw); // v111 初始安全上限，tick 随动收紧（WxRestCapSync）
             } catch (...) { log_line("PANEL wx container EXCEPTION"); }
             WxPartsApply(tb, pre, rest);
             continue;
@@ -3009,6 +3078,10 @@ static void PanelFree(bool restoreNative) {
         }
     }
     for (int i = 0; i < 6; i++) { g_seg[i] = nullptr; g_segHidden[i] = false; g_segDesired[i] = 0; }
+    // v110：wx 三引用随会话清零——此前只清 g_seg 不清 g_wx*，旧会话 TB 引用残留使
+    // 下次 build 的容器分支「引用非空→跳过创建」，新容器零子项=天气段空白（2026-11-28
+    // 实锤：host 重启后行1 仅时间，用户开关天气按钮=走 !SegWanted 清引用路径才恢复）。
+    g_wxPreRef = nullptr; g_wxEmoRef = nullptr; g_wxRestRef = nullptr;
     g_hpanelRef = nullptr;
     g_hpanel2Ref = nullptr;
     g_gridRef = nullptr;  // v71：Grid/竖线随引用释放（横板是它的子项，无独立残留）

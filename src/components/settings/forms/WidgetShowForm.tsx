@@ -75,6 +75,7 @@ const DEFAULT_CLOCKBAR_STYLE: ClockbarStyle = {
   weatherEmojiColor: true,
   weatherText: true,
   weatherWind: true,
+  weatherHumidity: true,
 };
 
 /** 时间格式预设（value=token 串，与后端 format_time_text 一致；空=后端默认 HH:mm） */
@@ -167,6 +168,7 @@ function normalizeStyle(raw: unknown): ClockbarStyle {
     weatherEmojiColor: r.weatherEmojiColor !== false,
     weatherText: r.weatherText !== false,
     weatherWind: r.weatherWind !== false,
+    weatherHumidity: r.weatherHumidity !== false,
   };
 }
 
@@ -643,6 +645,18 @@ const WidgetShowForm: React.FC = () => {
                   unCheckedChildren="隐藏"
                   onChange={(checked) =>
                     void commitStyle({ ...clockbarStyle, weatherWind: checked })
+                  }
+                />
+                <Tooltip title="相对湿度（高德数据源，如「湿度50%」），拼在现象文字后、风向风级前">
+                  <span style={{ whiteSpace: 'nowrap' }}>湿度</span>
+                </Tooltip>
+                <Switch
+                  size="small"
+                  checked={clockbarStyle.weatherHumidity}
+                  checkedChildren="显示"
+                  unCheckedChildren="隐藏"
+                  onChange={(checked) =>
+                    void commitStyle({ ...clockbarStyle, weatherHumidity: checked })
                   }
                 />
               </div>

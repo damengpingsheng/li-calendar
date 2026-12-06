@@ -301,9 +301,11 @@ fn sanitize_seg_text(s: &str) -> String {
 }
 
 /// 生产默认样式（v56：fontscale 1.0=段字号与所在行系统文本对齐（行感知基准，
-/// 见 tap v56 注）；segmaxw 220（v61：天气段加城区名/风向风级后 170 截断「东北
-/// 风1~3级」实测，放宽单段预算，capw 总预算+优先级隐藏仍护底）/ capw 620 / input 1）。
-pub const DEFAULT_STYLE: &str = "\"fontscale\":1.0,\"segmaxw\":220,\"capw\":620,\"input\":1";
+/// 见 tap v56 注）；segmaxw 380（2026-12-06 构件极值测算：现象表含「雷阵雨并伴有
+/// 冰雹」8字 +76、城区名4字 +25、负温 -15℃ +14、风级10~12级 +14，全叠加 ~368，
+/// 放宽到 380 全覆盖——tap v111 起单段截断为诚实省略号语义，宽度只在文本真变长时
+/// 撑开，平时零视觉影响；capw 620 最坏行1≈424 仍护底）/ capw 620 / input 1）。
+pub const DEFAULT_STYLE: &str = "\"fontscale\":1.0,\"segmaxw\":380,\"capw\":620,\"input\":1";
 
 /// S 阶段段 id 与 tap SEGNAME 对齐（hide/rows 仍仅数据段）；v64 外观键（colors/sizes/
 /// order）覆盖全部六段——time/date 也是自建段。

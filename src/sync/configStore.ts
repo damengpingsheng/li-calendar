@@ -48,6 +48,7 @@ const configWindowsDefaults = {
     weatherEmojiColor: true,
     weatherText: true,
     weatherWind: true,
+    weatherHumidity: true,
   },
   desktopWindowPosition: null,
   customTrayClockEnabled: true,

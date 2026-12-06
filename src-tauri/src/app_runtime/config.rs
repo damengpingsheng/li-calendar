@@ -80,6 +80,9 @@ pub struct ClockbarStyleConfig {
     /// 风向风级开关（v61 高德源：缺省开；关=不拼「东北风3~4级」）。
     #[serde(default)]
     pub weather_wind: Option<bool>,
+    /// 湿度开关（高德源：缺省开；关=不拼「湿度50%」）。
+    #[serde(default)]
+    pub weather_humidity: Option<bool>,
 }
 
 /// 自 `liConfig.json` 反序列化的功能开关快照。

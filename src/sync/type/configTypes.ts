@@ -92,6 +92,8 @@ export interface ClockbarStyle {
   weatherText: boolean;
   /** 风向风级开关（高德数据源；缺省开） */
   weatherWind: boolean;
+  /** 湿度开关（高德数据源；缺省开） */
+  weatherHumidity: boolean;
 }
 
 export interface ConfigWindows extends WindowsDesktop, WindowsTaskbar {

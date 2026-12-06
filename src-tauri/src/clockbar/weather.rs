@@ -32,6 +32,9 @@ pub struct WeatherNow {
     /// 城区名自动跟随（高德 lives[0].city / 天气网 dataSK.cityname 剥「市/区/县」
     /// 后缀；liConfig weatherCity 非空时被手动值覆盖）
     pub city_auto: String,
+    /// 相对湿度百分比数字串如 "50"（仅高德源有；天气网 dataSK 无此字段恒空——
+    /// 展示为 `湿度50%`，空=不拼）
+    pub humidity: String,
 }
 
 /// 天气段展示选项（T 阶段定案：城区名+emoji 图标+现象文字，全部可配）。
@@ -48,6 +51,8 @@ pub struct DisplayOpts {
     pub show_text: bool,
     /// 风向风级开关（缺省开；仅高德源有数据，关=不拼「东北风3~4级」）
     pub show_wind: bool,
+    /// 湿度开关（缺省开；仅高德源有数据，关=不拼「湿度50%」）
+    pub show_humidity: bool,
 }
 
 impl Default for DisplayOpts {
@@ -58,6 +63,7 @@ impl Default for DisplayOpts {
             emoji_color: true,
             show_text: true,
             show_wind: true,
+            show_humidity: true,
         }
     }
 }
@@ -82,6 +88,9 @@ impl DisplayOpts {
         }
         if let Some(v) = cfg.weather_wind {
             o.show_wind = v;
+        }
+        if let Some(v) = cfg.weather_humidity {
+            o.show_humidity = v;
         }
         o
     }
@@ -179,7 +188,8 @@ fn format_wind(dir: &str, power: &str) -> String {
 }
 
 /// 任务栏天气段展示拆分（v68）：`(整串, emoji Run 文本)`。整串恒为旧 format_now
-/// 口径 `[城区名 ][emoji ]温度℃[ 现象][ 风向]`（比较/日志/兼容用）；emoji Run=
+/// 口径 `[城区名 ][emoji ]温度℃[ 现象][ 湿度50%][ 风向]`（比较/日志/兼容用）；
+/// emoji Run=
 /// 图标基字符+变体符（不含尾随空格；空=无图标/图标关/降级态）——host 经 c1set
 /// `wxemo` 下发，tap 据此把天气文案拆 [前段][emoji][后段] 三段 Inlines 实现图标
 /// 单独放大（esize_weather）。
@@ -215,6 +225,14 @@ pub fn format_now_parts(w: Option<&WeatherNow>, o: &DisplayOpts) -> (String, Str
         if !txt.is_empty() {
             s.push(' ');
             s.push_str(txt);
+        }
+    }
+    if o.show_humidity {
+        let h = w.humidity.trim();
+        if !h.is_empty() {
+            s.push_str(" 湿度");
+            s.push_str(h);
+            s.push('%');
         }
     }
     if o.show_wind {
@@ -419,7 +437,8 @@ pub fn fetch_now(cityid: &str) -> Result<WeatherNow, String> {
     let ws = ws.trim_end_matches('级');
     let wind = format_wind(&json_str(&j, "WD").unwrap_or_default(), ws);
     let city_auto = strip_city_suffix(&json_str(&j, "cityname").unwrap_or_default());
-    Ok(WeatherNow { temp, text, code: num, wind, city_auto })
+    // dataSK 无湿度字段，恒空（天气网源不拼湿度段）
+    Ok(WeatherNow { temp, text, code: num, wind, city_auto, humidity: String::new() })
 }
 
 /// 高德天气实况（restapi.amap.com/v3/weather/weatherInfo，HTTP 直连零新依赖，
@@ -456,7 +475,9 @@ pub fn fetch_now_amap(key: &str, adcode: &str) -> Result<WeatherNow, String> {
     // 城区名自动跟随：lives[0].city（如「昌平区」「北京市」）剥一层 市/区/县 后缀
     let raw_city = json_str(&body, "city").unwrap_or_default();
     let city_auto = strip_city_suffix(&raw_city);
-    Ok(WeatherNow { temp, code: amap_text_code(&text), text, wind, city_auto })
+    // 相对湿度百分比（lives[0].humidity 如 "50"；空/缺=不拼湿度段）
+    let humidity = json_str(&body, "humidity").unwrap_or_default().trim().to_string();
+    Ok(WeatherNow { temp, code: amap_text_code(&text), text, wind, city_auto, humidity })
 }
 
 /// 城区名剥一层尾缀（「昌平区」→昌平、「北京市」→北京）；剥完为空则原样返回。
@@ -698,6 +719,30 @@ mod weather_v68_tests {
         DisplayOpts { city: "昌平".into(), ..DisplayOpts::default() }
     }
 
+    /// 湿度段拼装：仅高德源有 humidity，拼成「湿度50%」缀在现象文字后、风向前；
+    /// 关开关/空值不拼。
+    #[test]
+    fn parts_with_humidity() {
+        let w = WeatherNow {
+            temp: "26".into(),
+            text: "晴".into(),
+            code: 0,
+            wind: "东北风3~4级".into(),
+            city_auto: String::new(),
+            humidity: "50".into(),
+        };
+        let (full, _) = format_now_parts(Some(&w), &opts());
+        assert_eq!(full, "昌平 🌞\u{fe0f} 26℃ 晴 湿度50% 东北风3~4级");
+
+        let off = DisplayOpts { show_humidity: false, ..opts() };
+        let (full_off, _) = format_now_parts(Some(&w), &off);
+        assert_eq!(full_off, "昌平 🌞\u{fe0f} 26℃ 晴 东北风3~4级");
+
+        let no_h = WeatherNow { humidity: String::new(), ..w };
+        let (full_none, _) = format_now_parts(Some(&no_h), &opts());
+        assert_eq!(full_none, "昌平 🌞\u{fe0f} 26℃ 晴 东北风3~4级");
+    }
+
     /// 有图标：emoji Run=基字符+FE0F；前段(城区名+空格)+Run+空格+后段=整串。
     #[test]
     fn parts_with_emoji() {
@@ -707,6 +752,7 @@ mod weather_v68_tests {
             code: 4,
             wind: String::new(),
             city_auto: String::new(),
+            humidity: String::new(),
         };
         let (full, emo) = format_now_parts(Some(&w), &opts());
         assert_eq!(emo, "\u{26C8}\u{FE0F}");
@@ -726,6 +772,7 @@ mod weather_v68_tests {
             code: 0,
             wind: String::new(),
             city_auto: String::new(),
+            humidity: String::new(),
         };
         let off = DisplayOpts { emoji: false, ..opts() };
         let (full, emo) = format_now_parts(Some(&w), &off);
