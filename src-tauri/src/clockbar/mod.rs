@@ -47,11 +47,7 @@ pub(crate) static TICK_REINIT: AtomicBool = AtomicBool::new(false);
 
 pub(crate) fn dbg_log(msg: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(r"D:\agents_tmp\clockbar_host.log")
-    {
+    if let Some(mut f) = crate::open_debug_log("clockbar_host.log") {
         let ts = crate::timestamp_string();
         let _ = writeln!(f, "[{ts}] {msg}");
     }
@@ -67,14 +63,14 @@ pub fn injection_enabled() -> bool {
 pub fn tap_dll_path() -> Option<std::path::PathBuf> {
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {
-            let p = dir.join("lical_clock_tap111.dll");
+            let p = dir.join("lical_clock_tap112.dll");
             if p.exists() {
                 return Some(p);
             }
         }
     }
     let dev = std::path::PathBuf::from(
-        r"D:\project\li-calendar\src-tauri\clockbar\bin\lical_clock_tap111.dll",
+        r"D:\project\li-calendar\src-tauri\clockbar\bin\lical_clock_tap112.dll",
     );
     dev.exists().then_some(dev)
 }

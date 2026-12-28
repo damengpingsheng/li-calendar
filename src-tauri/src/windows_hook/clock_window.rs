@@ -13,10 +13,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use super::state::CLOCK_AREA_RECT_CACHE;
 use super::window_utils::get_window_class_name;
 
-/// 时钟矩形诊断日志：存在标记文件 `D:\agents_tmp\clockrect_debug` 时才写
+/// 时钟矩形诊断日志：存在标记文件 `logs\clockrect_debug` 时才写
 /// （周期探测每 2s 一条，常开会刷爆 menu_dbg.log）。
 fn clockrect_log(msg: &str) {
-    if std::path::Path::new(r"D:\agents_tmp\clockrect_debug").exists() {
+    if crate::debug_mark("clockrect_debug").is_some_and(|p| p.exists()) {
         crate::dbg_log(&format!("clockrect: {msg}"));
     }
 }

@@ -178,16 +178,18 @@ fn watch_loop() {
     }
 }
 
-/// 诊断入口（留白分析基线用，2026-09-20）：`D:\agents_tmp\clockbar-c0.txt` 出现即
+/// 诊断入口（留白分析基线用，2026-09-20）：`logs\clockbar-c0.txt` 出现即
 /// 执行一次只读诊断并删除文件。内容 `c0tree`/`c0meas` 经管道透传给 tap（输出落在
 /// `clockbar_tap_b65.log`）；`uia` 走 host 侧原生 UIA 探针（输出 menu_dbg.log）。
 /// 生产管道只收 explorer 客户端、host 无外部透传入口，文件触发是唯一无侵入通道。
 fn c0_diag_check(session_active: bool) {
-    const C0_PATH: &str = r"D:\agents_tmp\clockbar-c0.txt";
-    let Ok(content) = std::fs::read_to_string(C0_PATH) else {
+    let Some(c0_path) = crate::debug_mark("clockbar-c0.txt") else {
         return;
     };
-    if std::fs::remove_file(C0_PATH).is_err() {
+    let Ok(content) = std::fs::read_to_string(&c0_path) else {
+        return;
+    };
+    if std::fs::remove_file(&c0_path).is_err() {
         super::dbg_log("c0diag: trigger file delete failed — skip acting (anti-loop)");
         return;
     }

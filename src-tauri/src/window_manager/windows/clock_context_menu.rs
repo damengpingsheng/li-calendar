@@ -154,7 +154,7 @@ fn ensure_window(app_handle: &AppHandle) -> Option<WebviewWindow> {
 /// 否则首次右键时才创建 WebView，加载的一秒内点击无效。
 /// 仅 Tauri 菜单模式需要；原生菜单模式跳过（无 WebView 加载问题）。
 pub fn precreate_clock_context_menu(app_handle: &AppHandle) {
-    if !std::path::Path::new(r"D:\agents_tmp\ccm_tauri_menu").exists() {
+    if !crate::debug_mark("ccm_tauri_menu").is_some_and(|p| p.exists()) {
         return;
     }
     let _ = ensure_window(app_handle);

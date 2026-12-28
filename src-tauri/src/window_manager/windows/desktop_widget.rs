@@ -23,7 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 fn pin_window_to_bottom(window_hwnd: HWND) {
     // 诊断开关：存在标记文件时恢复旧的 Progman 跨进程挂接（层 1 变量隔离实验用）——
     // 跨进程 owner 会隐式合并两线程输入队列（等价 AttachThreadInput）。
-    if std::path::Path::new(r"D:\agents_tmp\pin_progman").exists() {
+    if crate::debug_mark("pin_progman").is_some_and(|p| p.exists()) {
         unsafe {
             if let Ok(progman) = FindWindowW(w!("Progman"), None) {
                 if !progman.0.is_null() {

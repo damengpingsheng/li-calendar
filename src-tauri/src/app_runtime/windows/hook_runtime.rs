@@ -83,7 +83,7 @@ pub async fn start_hook_listener(
                     continue;
                 }
                 // 隔离实验开关：存在标记文件时不弹菜单（仅记录事件）。
-                if std::path::Path::new(r"D:\agents_tmp\ccm_disabled").exists() {
+                if crate::debug_mark("ccm_disabled").is_some_and(|p| p.exists()) {
                     crate::dbg_log("right click (menu suppressed by experiment A)");
                     continue;
                 }
@@ -93,8 +93,8 @@ pub async fn start_hook_listener(
                 ));
                 // 菜单实现双模式：默认原生 TrackPopupMenu（系统风格）；
                 // 存在 `ccm_tauri_menu` 标记文件时改用 Tauri 置顶窗口菜单（备用）。
-                let use_tauri_menu =
-                    std::path::Path::new(r"D:\agents_tmp\ccm_tauri_menu").exists();
+                let use_tauri_menu = crate::debug_mark("ccm_tauri_menu")
+                    .is_some_and(|p| p.exists());
                 if use_tauri_menu {
                     if let Err(error) = crate::window_manager::show_clock_context_menu(
                         &app_handle,

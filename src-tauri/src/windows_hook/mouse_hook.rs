@@ -350,11 +350,11 @@ unsafe fn describe_hwnd(hwnd: HWND) -> String {
 
 /// 在低级钩子回调内记录按钮事件的落点窗口与 GUI 线程状态（诊断专用，保持轻量）。
 ///
-/// 门控：存在标记文件 `D:\agents_tmp\hook_forensics` 时才记录——低级钩子回调
+/// 门控：存在标记文件 `logs\hook_forensics` 时才记录——低级钩子回调
 /// 内做常规文件 I/O 有超时摘钩风险，生产环境默认关闭（历史版本曾无条件写盘
 /// 攒出 13.6MB 日志）。
 fn forensics_log_event(msg: u32, x: i32, y: i32) {
-    if !std::path::Path::new(r"D:\agents_tmp\hook_forensics").exists() {
+    if !crate::debug_mark("hook_forensics").is_some_and(|p| p.exists()) {
         return;
     }
     let in_clock = is_mouse_in_clock_area(x, y);
@@ -380,10 +380,17 @@ fn forensics_log_event(msg: u32, x: i32, y: i32) {
     };
     if let Ok(mut guard) = FORENSICS_FILE.lock() {
         if guard.is_none() {
+            let Some(log_path) = crate::debug_log_dir().map(|d| d.join("hook_forensics.log"))
+            else {
+                return;
+            };
+            if let Some(dir) = crate::debug_log_dir() {
+                let _ = std::fs::create_dir_all(dir);
+            }
             match std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
-                .open(r"D:\agents_tmp\hook_forensics.log")
+                .open(log_path)
             {
                 Ok(f) => *guard = Some(f),
                 Err(_) => return,

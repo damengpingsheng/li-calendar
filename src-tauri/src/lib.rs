@@ -78,16 +78,75 @@ pub struct AppState {
 /// 允许退出标志位，用于拦截默认关闭事件，实现后台运行
 static ALLOW_EXIT: AtomicBool = AtomicBool::new(false);
 
+// ── 调试日志基建（2026-12-20：迁出已停用的 D:\agents_tmp + 总开关）──
+//
+// 总开关 debug_enabled()：环境变量 LICAL_DEBUG=1|true|on（进程启动时缓存一次）
+// 或 logs\debug 标记文件存在（每次调用即查，可热切换）。默认关闭——关闭时
+// 不创建、不写任何日志文件。
+//
+// 日志目录 = exe 同目录 logs\（部署态 D:\Program Files\li-calendar\logs\，
+// dev 态 target\debug\logs\），与 webview-data 同一硬编码哲学：目录随 exe 走。
+
+#[cfg(desktop)]
+fn debug_log_dir() -> Option<std::path::PathBuf> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+            .map(|d| d.join("logs"))
+    })
+    .clone()
+}
+
+/// 调试标记/开关文件路径：`logs\<name>`。诊断门控与开关类标记统一放日志目录。
+#[cfg(desktop)]
+pub fn debug_mark(name: &str) -> Option<std::path::PathBuf> {
+    debug_log_dir().map(|d| d.join(name))
+}
+
+#[cfg(desktop)]
+fn debug_enabled() -> bool {
+    static ENV_DEBUG: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ENV_DEBUG.get_or_init(|| {
+        matches!(
+            std::env::var("LICAL_DEBUG").as_deref(),
+            Ok("1") | Ok("true") | Ok("on")
+        )
+    }) {
+        return true;
+    }
+    debug_mark("debug").is_some_and(|p| p.exists())
+}
+
+/// 打开调试日志（开关关闭返回 None，不落盘；单文件超 32MB 先删旧再写——
+/// 调试日志只关心最近行为，不保留历史）。
+#[cfg(desktop)]
+fn open_debug_log(name: &str) -> Option<std::fs::File> {
+    if !debug_enabled() {
+        return None;
+    }
+    let dir = debug_log_dir()?;
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join(name);
+    if let Ok(md) = std::fs::metadata(&path) {
+        if md.len() > 32 * 1024 * 1024 {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()
+}
+
 #[cfg(desktop)]
 /// 追加写入诊断日志（定位右键菜单「退出」无反应）。
 /// 行首带本地时间戳（几何归因依赖事件时序测量）。
 fn dbg_log(msg: &str) {
     use std::io::Write;
-    if let Ok(mut f) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(r"D:\agents_tmp\menu_dbg.log")
-    {
+    if let Some(mut f) = open_debug_log("menu_dbg.log") {
         let ts = timestamp_string();
         let _ = writeln!(f, "[{ts}] {msg}");
     }
@@ -159,11 +218,7 @@ pub fn run() {
         } else {
             "(non-string payload)".into()
         };
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(r"D:\agents_tmp\lical_panic.log")
-        {
+        if let Some(mut f) = open_debug_log("lical_panic.log") {
             use std::io::Write;
             let _ = writeln!(
                 f,

@@ -160,7 +160,7 @@ fn rect_eq(a: Option<RECT>, b: Option<RECT>) -> bool {
 
 /// 几何应用诊断日志（标记文件门控，随动跟随动画期间会逐帧触发）。
 fn geom_log(msg: &str) {
-    if std::path::Path::new(r"D:\agents_tmp\clockrect_debug").exists() {
+    if crate::debug_mark("clockrect_debug").is_some_and(|p| p.exists()) {
         crate::dbg_log(&format!("clockrect: {msg}"));
     }
 }

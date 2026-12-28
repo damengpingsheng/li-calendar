@@ -222,10 +222,24 @@ static const IID IID_IXamlDiagnostics_ = {
 #endif
 static wchar_t g_pipeName[96];
 static wchar_t g_logPath[96];
+static volatile LONG g_logEnabled = 0; // 调试开关：安装目录 logs\debug 标记存在才写日志
 
-static void init_paths() {
+static void init_paths(HMODULE self) {
     _snwprintf_s(g_pipeName, 96, _TRUNCATE, L"\\\\.\\pipe\\lical-clockbar-b%d", TAPVER);
-    _snwprintf_s(g_logPath, 96, _TRUNCATE, L"D:\\agents_tmp\\clockbar_tap_b%d.log", TAPVER);
+    // 日志随 DLL 落安装目录 logs\（lical_clock_tap.dll 与主 exe 同目录），
+    // 不再写已停用的 D:\agents_tmp。开关 = logs\debug 标记文件存在（默认关闭，
+    // 关闭时 log_line 直接丢弃、flush 线程永不建文件）；改标记后需重注入生效。
+    WCHAR dll[MAX_PATH];
+    DWORD n = self ? GetModuleFileNameW(self, dll, MAX_PATH) : 0;
+    if (n == 0) return;
+    WCHAR* cut = wcsrchr(dll, L'\\');
+    if (!cut) return;
+    *cut = 0;
+    _snwprintf_s(g_logPath, 96, _TRUNCATE, L"%s\\logs\\clockbar_tap_b%d.log", dll, TAPVER);
+    WCHAR mark[MAX_PATH];
+    _snwprintf_s(mark, 96, _TRUNCATE, L"%s\\logs\\debug", dll);
+    if (GetFileAttributesW(mark) != INVALID_FILE_ATTRIBUTES)
+        InterlockedExchange(&g_logEnabled, 1);
 }
 
 // ── 日志：内存缓冲 + 后台落盘（回调线程只做拼接）─────
@@ -241,6 +255,7 @@ static volatile LONG  g_adviseCount = 0;
 static volatile LONG  g_unadviseCount = 0;
 
 static void log_line(const char* fmt, ...) {
+    if (!g_logEnabled) return;
     InterlockedIncrement(&g_logLines);
     if (g_logLines > kMaxLoggedLines) return;
     char tmp[1400];
@@ -371,14 +386,16 @@ static volatile LONG g_panelWanted = 0;  // host 要求面板在场（c1set 置�
 static volatile LONG g_panelOn = 0;      // 面板在场标志（定义于 C1 段，此处仅供树回调判读）
 static bool g_hasData = false;           // host 下发的段文案缓存（重建用）
 
-// locate 判定（调用方持 g_stateLock）：链 = DTIC → ContainerGrid → 无名 StackPanel → Time/Date
+// locate 判定（调用方持 g_stateLock）：链 = DTIC → ContainerGrid → StackPanel（匿名或 DateTimeStackPanel）→ Time/Date
 static bool chain_matches(const std::unordered_map<unsigned long long, Node>& m,
                           unsigned long long hTime, unsigned long long hDate) {
     auto itT = m.find(hTime); if (itT == m.end()) return false;
     if (itT->second.name != "TimeInnerTextBlock") return false;
     auto itS = m.find(itT->second.parent); if (itS == m.end()) return false;
     if (itS->second.type.find("StackPanel") == std::string::npos) return false;
-    if (!itS->second.name.empty()) return false;
+    // 2026-12-21 更新（KB5135565/KB5143899）给时钟 StackPanel 加了名（DateTimeStackPanel），
+    // 原匿名断言失效 → locate 永不触发（开机时钟缺失根因，12-28 树回放实证）。接受匿名或已知名。
+    if (!itS->second.name.empty() && itS->second.name != "DateTimeStackPanel") return false;
     auto itC = m.find(itS->second.parent); if (itC == m.end()) return false;
     if (itC->second.name != "ContainerGrid") return false;
     auto itD = m.find(itC->second.parent); if (itD == m.end()) return false;
@@ -3765,11 +3782,11 @@ extern "C" STDAPI DllGetClassObject(REFCLSID rclsid, REFIID riid, void** ppv) {
 }
 extern "C" STDAPI DllCanUnloadNow() { return S_FALSE; }
 
-BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID) {
+BOOL APIENTRY DllMain(HMODULE hmod, DWORD reason, LPVOID) {
     // 钩子注入通道（TranslucentTB 同款）：宿主经 SetWindowsHookEx 把本 DLL 载入 explorer；
     // DllMain 里仅 CreateThread（允许），初始化全部在 InstallThread。仅当宿主是 explorer.exe。
     if (reason == DLL_PROCESS_ATTACH) {
-        init_paths();
+        init_paths(hmod); // GetModuleFileNameW(自身) 只读 PEB 模块列表，loader lock 内安全
         WCHAR exe[MAX_PATH]; DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
         if (n > 0) {
             const WCHAR* base = wcsrchr(exe, L'\\');

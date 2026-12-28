@@ -54,10 +54,15 @@ pub fn create_shared_state() -> AppState {
 pub fn setup_desktop_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     let app_handle = app.handle();
     let app_state: State<AppState> = app.state();
-    // 前端运行时错误写入文件，便于诊断窗口未渲染等问题。
+    // 前端运行时错误写入文件，便于诊断窗口未渲染等问题（调试开关门控）。
     let _ = app_handle.listen("ov-err", move |ev| {
         let msg = format!("{:?}", ev.payload());
-        let _ = std::fs::write(r"D:\agents_tmp\overlay_err.log", msg);
+        if crate::debug_enabled() {
+            if let Some(dir) = crate::debug_log_dir() {
+                let _ = std::fs::create_dir_all(&dir);
+                let _ = std::fs::write(dir.join("overlay_err.log"), msg);
+            }
+        }
     });
     #[cfg(windows)]
     let show_startup_popup = false;
@@ -121,18 +126,24 @@ pub fn setup_desktop_app(app: &mut tauri::App) -> Result<(), Box<dyn std::error:
         crate::clockbar::apply_injection(clockbar_injection_enabled);
 
         // E6 试验钩子（F 阶段清理）：标记文件驱动开关切换，等价设置页命令路径。
-        // D:\agents_tmp\lical_inject_on / lical_inject_off 触发一次并自删。
+        // logs\lical_inject_on / lical_inject_off 触发一次并自删。
         {
             let toggle_handle = app_handle.clone();
             std::thread::Builder::new()
                 .name("clockbar-toggle-hook".into())
                 .spawn(move || loop {
                     std::thread::sleep(std::time::Duration::from_millis(1000));
-                    let on = std::path::Path::new(r"D:\agents_tmp\lical_inject_on").exists();
-                    let off = std::path::Path::new(r"D:\agents_tmp\lical_inject_off").exists();
+                    let on = crate::debug_mark("lical_inject_on")
+                        .is_some_and(|p| p.exists());
+                    let off = crate::debug_mark("lical_inject_off")
+                        .is_some_and(|p| p.exists());
                     if on || off {
-                        let _ = std::fs::remove_file(r"D:\agents_tmp\lical_inject_on");
-                        let _ = std::fs::remove_file(r"D:\agents_tmp\lical_inject_off");
+                        if let Some(p) = crate::debug_mark("lical_inject_on") {
+                            let _ = std::fs::remove_file(p);
+                        }
+                        if let Some(p) = crate::debug_mark("lical_inject_off") {
+                            let _ = std::fs::remove_file(p);
+                        }
                         crate::clockbar::dbg_log(&format!("toggle hook fired on={on} off={off}"));
                         let enabled = on;
                         crate::clockbar::apply_injection(enabled);
